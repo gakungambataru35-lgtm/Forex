@@ -1,0 +1,17 @@
+{
+  "balance": 9925.0,
+  "positions": {
+    "EUR/USD": null,
+    "GBP/USD": null,
+    "AUD/USD": null
+  },
+  "daily_date": "2026-12-31",
+  "daily_start_balance": 9925.0,
+  "daily_realized_pnl": 0.0,
+  "daily_limit_alerted": false,
+  "last_evaluated_bar": {
+    "EUR/USD": "2026-12-30T19:00:00+00:00",
+    "GBP/USD": "2026-12-30T19:00:00+00:00",
+    "AUD/USD": "2026-12-30T19:00:00+00:00"
+  }
+}

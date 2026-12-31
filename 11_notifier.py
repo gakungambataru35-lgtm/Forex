@@ -123,6 +123,10 @@ class NotificationDispatcher:
             title = f"🛑 STOP-LOSS TRIGGERED: {symbol} (-${abs(pnl):.2f})"
             color = 0xdc2626
             desc  = f"Risk management stop executed. Max risk preserved."
+        elif "MANUAL" in action_type:
+            title = f"✋ MANUAL CLOSE: {symbol} (${pnl:+.2f})"
+            color = 0x22c55e if pnl >= 0 else 0xf59e0b
+            desc  = f"Position closed manually on terminal (**${pnl:+.2f}**)."
         else:
             title = f"ℹ️ BOT EVENT: {symbol} - {action_type}"
             color = 0x3b82f6
@@ -157,6 +161,43 @@ class NotificationDispatcher:
         # Dispatch
         tg_ok, tg_status = self.send_telegram(telegram_msg)
         dc_ok, dc_status = self.send_discord(title, desc, color=color, fields=fields)
+
+        return {"telegram": tg_status, "discord": dc_status}
+
+    def dispatch_error_alert(self, symbol, error_msg, context="Live Loop"):
+        """Send an alert to Telegram/Discord when a pair check fails or a risk cap trips."""
+        now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        title = f"⚠️ BOT ALERT: {symbol}"
+        desc  = f"**{context}**: {error_msg}"
+
+        fields = [
+            {"name": "Target", "value": symbol, "inline": True},
+            {"name": "Context", "value": context, "inline": True},
+            {"name": "Time", "value": now, "inline": True},
+            {"name": "Details", "value": str(error_msg)[:1000], "inline": False},
+        ]
+
+        telegram_msg = (
+            f"*{title}*\n"
+            f"• *Context*: `{context}`\n"
+            f"• *Details*: `{error_msg}`\n"
+            f"• *Time*: `{now}`"
+        )
+
+        print("\n" + "—" * 60)
+        print("📲 [SYSTEM ALERT PREVIEW]")
+        print(telegram_msg.replace("*", "").replace("`", ""))
+        print("—" * 60)
+
+        try:
+            tg_ok, tg_status = self.send_telegram(telegram_msg)
+        except Exception as exc:
+            tg_status = f"Telegram alert failed: {exc}"
+
+        try:
+            dc_ok, dc_status = self.send_discord(title, desc, color=0xf59e0b, fields=fields)
+        except Exception as exc:
+            dc_status = f"Discord alert failed: {exc}"
 
         return {"telegram": tg_status, "discord": dc_status}
 

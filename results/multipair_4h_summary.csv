@@ -1,0 +1,7 @@
+Strategy,Trades,Win Rate %,Spread Cost ($),Profit Factor,Sharpe,Max DD %,Final ($),Net Return %,Window
+4-Pair Trend Only (ADX >= 22),88,35.2,242.92,1.19,0.5,10.92,10894.88,8.95,Full 2Y
+4-Pair Mean-Rev Only (ADX < 20),141,40.4,321.63,1.22,0.64,13.33,11471.55,14.72,Full 2Y
+4-Pair Dual-Regime (Trend + MR),216,37.5,548.64,1.13,0.53,16.31,11444.62,14.45,Full 2Y
+4-Pair Trend Only (ADX >= 22),33,39.4,94.5,1.42,0.94,5.61,10682.25,6.82,Recent 40% OOS
+4-Pair Mean-Rev Only (ADX < 20),64,42.2,152.12,1.28,0.8,8.95,10807.83,8.08,Recent 40% OOS
+4-Pair Dual-Regime (Trend + MR),91,38.5,229.71,1.15,0.6,10.88,10660.45,6.6,Recent 40% OOS

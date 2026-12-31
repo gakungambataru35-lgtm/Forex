@@ -22,11 +22,12 @@
 import os
 import pandas as pd
 import numpy as np
-import ta
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import matplotlib.dates as mdates
+
+from strategy import resample_to_4h, add_dual_regime_signals, calculate_sl_tp_distances
 
 CSV_FILE = "data/EURUSD_1h.csv"
 os.makedirs("results", exist_ok=True)
@@ -51,59 +52,7 @@ def load_4h_data(path):
     for col in ["Open", "High", "Low", "Close"]:
         raw[col] = raw[col].astype(float)
 
-    df_4h = raw.resample("4h").agg({
-        "Open": "first", "High": "max", "Low": "min", "Close": "last"
-    }).dropna()
-    return df_4h
-
-
-def add_dual_regime_signals(df):
-    """Compute indicators and label Trend vs Mean-Reversion candidate signals."""
-    d = df.copy()
-    close, high, low = d["Close"], d["High"], d["Low"]
-
-    d["Fast"]  = ta.trend.ema_indicator(close, window=9)
-    d["Slow"]  = ta.trend.ema_indicator(close, window=21)
-    d["Trend"] = ta.trend.ema_indicator(close, window=200)
-    d["RSI"]   = ta.momentum.rsi(close, window=14)
-    d["ATR"]   = ta.volatility.average_true_range(high, low, close, window=14)
-    d["ADX"]   = ta.trend.adx(high, low, close, window=14)
-
-    bb = ta.volatility.BollingerBands(close, window=20, window_dev=2.0)
-    d["BB_High"] = bb.bollinger_hband()
-    d["BB_Mid"]  = bb.bollinger_mavg()
-    d["BB_Low"]  = bb.bollinger_lband()
-
-    d = d.dropna().copy()
-    d["prev_Fast"] = d["Fast"].shift(1)
-    d["prev_Slow"] = d["Slow"].shift(1)
-
-    # Trend signals (ADX >= 22)
-    d["Trend_Sig"] = "HOLD"
-    trend_long = (
-        (d["ADX"] >= 22.0) &
-        (d["Fast"] > d["Slow"]) &
-        (d["prev_Fast"] <= d["prev_Slow"]) &
-        (d["Close"] > d["Trend"]) &
-        (d["RSI"] < 68)
-    )
-    trend_short = (
-        (d["ADX"] >= 22.0) &
-        (d["Fast"] < d["Slow"]) &
-        (d["prev_Fast"] >= d["prev_Slow"]) &
-        (d["Close"] < d["Trend"]) &
-        (d["RSI"] > 32)
-    )
-    d.loc[trend_long, "Trend_Sig"]  = "BUY_LONG"
-    d.loc[trend_short, "Trend_Sig"] = "SELL_SHORT"
-
-    # Mean-Reversion signals (ADX < 20, fading oversold/overbought Bollinger extremes)
-    d["MR_Sig"] = "HOLD"
-    mr_long  = (d["ADX"] < 20.0) & (d["Close"] <= d["BB_Low"]) & (d["RSI"] < 32)
-    mr_short = (d["ADX"] < 20.0) & (d["Close"] >= d["BB_High"]) & (d["RSI"] > 68)
-    d.loc[mr_long, "MR_Sig"]  = "BUY_LONG"
-    d.loc[mr_short, "MR_Sig"] = "SELL_SHORT"
-    return d
+    return resample_to_4h(raw)
 
 
 def run_backtest(df, mode, label):
@@ -165,14 +114,9 @@ def run_backtest(df, mode, label):
 
             if sig != "HOLD":
                 risk_dlr = capital * RISK_PER_TRADE
-                if chosen_engine == "TREND":
-                    sl_dist = max(atr * 1.2, MIN_SL_PIPS)
-                    tp_dist = sl_dist * (2.8 / 1.2)
-                else:
-                    # Mean reversion: target snapback to BB_Mid (at least 1.5x ATR)
-                    sl_dist = max(atr * 1.5, MIN_SL_PIPS)
-                    dist_to_mid = abs(float(row["BB_Mid"]) - p)
-                    tp_dist = max(dist_to_mid, sl_dist * 1.1)
+                sl_dist, tp_dist = calculate_sl_tp_distances(
+                    chosen_engine, atr, row["BB_Mid"], p, MIN_SL_PIPS
+                )
 
                 units = max(round(risk_dlr / sl_dist), 1)
                 entry_price = p

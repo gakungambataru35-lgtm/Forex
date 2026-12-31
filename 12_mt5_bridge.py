@@ -71,24 +71,101 @@ class MT5BrokerConnector:
         info = mt5.account_info()
         return float(info.balance) if info is not None else None
 
-    def has_open_position(self, symbol="EURUSD"):
+    def get_account_equity(self):
+        """Return live MT5 account equity, or None if unavailable."""
+        if not self.connected:
+            return None
+        info = mt5.account_info()
+        return float(info.equity) if info is not None else None
+
+    def has_open_position(self, symbol="EURUSD", magic=100888):
         """Check if this bot already has an open MT5 position on symbol."""
         if not self.connected:
             return False
         positions = mt5.positions_get(symbol=symbol)
-        return positions is not None and len(positions) > 0
+        if not positions:
+            return False
+        return any(p.magic == magic for p in positions)
 
-    def get_closed_deals(self, since_dt, magic=100888):
-        """Return closed MT5 deals for our bot's magic number since since_dt."""
+    def count_open_positions(self, magic=100888):
+        """Return count of open MT5 positions owned by this bot."""
+        if not self.connected:
+            return 0
+        positions = mt5.positions_get()
+        if not positions:
+            return 0
+        return sum(1 for p in positions if p.magic == magic)
+
+    def get_total_unrealized_pnl(self, magic=100888):
+        """Return floating P&L (profit + swap) across open MT5 positions for this bot."""
+        if not self.connected:
+            return 0.0
+        positions = mt5.positions_get()
+        if not positions:
+            return 0.0
+        return sum(float(p.profit) + float(getattr(p, "swap", 0.0)) for p in positions if p.magic == magic)
+
+    @staticmethod
+    def _epoch_to_broker_naive(epoch_sec):
+        """Convert MT5 broker-shifted epoch seconds into a naive datetime matching pd.to_datetime(..., unit='s')."""
+        return datetime.datetime.fromtimestamp(epoch_sec, tz=datetime.timezone.utc).replace(tzinfo=None)
+
+    def get_symbol_tick_time(self, symbol="EURUSD"):
+        """Return latest broker server tick timestamp as naive datetime, or None."""
+        if not self.connected:
+            return None
+        tick = mt5.symbol_info_tick(symbol)
+        if tick is None or not tick.time:
+            return None
+        return self._epoch_to_broker_naive(tick.time)
+
+    def get_server_date(self, symbols=("EURUSD", "GBPUSD", "AUDUSD")):
+        """Return current MT5 server calendar date from live broker ticks, or None."""
+        if not self.connected:
+            return None
+        for sym in symbols:
+            tick_dt = self.get_symbol_tick_time(sym)
+            if tick_dt is not None:
+                return tick_dt.date()
+        return None
+
+    @staticmethod
+    def _label_close_reason(reason_code):
+        """Label MT5 closing deal reason as SL, TP, or manual."""
+        if reason_code == mt5.DEAL_REASON_SL:
+            return "SL"
+        if reason_code == mt5.DEAL_REASON_TP:
+            return "TP"
+        return "manual"
+
+    def get_closed_deals(self, since_dt=None, magic=100888):
+        """
+        Return closed MT5 deals belonging to bot positions opened with magic.
+        Matches DEAL_ENTRY_IN position_ids (magic == 100888) to DEAL_ENTRY_OUT deals
+        without filtering closing deals by magic, so manual closes (magic=0) are caught.
+        """
         if not self.connected:
             return []
-        until_dt = datetime.datetime.now() + datetime.timedelta(days=1)
-        deals = mt5.history_deals_get(since_dt, until_dt)
+        now_utc = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+        query_from = now_utc - datetime.timedelta(days=14)
+        until_dt = now_utc + datetime.timedelta(hours=24)
+        deals = mt5.history_deals_get(query_from, until_dt)
         if deals is None:
             return []
+
+        bot_position_ids = {
+            int(d.position_id)
+            for d in deals
+            if d.magic == magic and d.entry == mt5.DEAL_ENTRY_IN and int(d.position_id) != 0
+        }
+        if not bot_position_ids:
+            return []
+
         closed = []
         for d in deals:
-            if d.magic == magic and d.entry == mt5.DEAL_ENTRY_OUT:
+            if d.entry == mt5.DEAL_ENTRY_OUT and int(d.position_id) in bot_position_ids:
+                deal_time = self._epoch_to_broker_naive(d.time)
+                reason_code = int(d.reason)
                 closed.append({
                     "ticket": int(d.ticket),
                     "position_id": int(d.position_id),
@@ -97,8 +174,9 @@ class MT5BrokerConnector:
                     "price": float(d.price),
                     "units": round(float(d.volume) * 100_000),
                     "pnl": float(d.profit) + float(d.swap) + float(d.commission),
-                    "reason_code": int(d.reason),
-                    "time": datetime.datetime.fromtimestamp(d.time),
+                    "reason": self._label_close_reason(reason_code),
+                    "reason_code": reason_code,
+                    "time": deal_time,
                 })
         return closed
 
@@ -136,7 +214,41 @@ class MT5BrokerConnector:
         snapped = round(round(lots / step) * step, 2)
         return max(sym_info.volume_min, min(snapped, sym_info.volume_max))
 
-    def place_market_order(self, symbol, order_type, lots, sl_price, tp_price, comment="ForexBot"):
+    @staticmethod
+    def validate_order_constraints(order_type, price, sl_price, tp_price, ask, bid, sym_info, max_spread_pips=3.0):
+        """
+        Verify spread and broker stops_level before submitting an MT5 order.
+        Returns (is_valid, reason).
+        """
+        point = float(getattr(sym_info, "point", 0.0) or 0.0)
+        digits = int(getattr(sym_info, "digits", 5))
+        pip_size = (point * 10.0) if digits in (3, 5) else point
+
+        if pip_size > 0 and max_spread_pips is not None:
+            spread_pips = (float(ask) - float(bid)) / pip_size
+            if spread_pips > max_spread_pips:
+                return False, f"Spread {spread_pips:.2f} pips exceeds max {max_spread_pips:.2f} pips"
+
+        stops_level = int(getattr(sym_info, "trade_stops_level", 0) or 0)
+        min_stop_dist = stops_level * point
+
+        if order_type == mt5.ORDER_TYPE_BUY:
+            if sl_price >= price or tp_price <= price:
+                return False, f"Invalid BUY SL/TP placement around price {price:.{digits}f}"
+        else:
+            if sl_price <= price or tp_price >= price:
+                return False, f"Invalid SELL SL/TP placement around price {price:.{digits}f}"
+
+        if min_stop_dist > 0:
+            if abs(price - sl_price) < min_stop_dist or abs(tp_price - price) < min_stop_dist:
+                return False, (
+                    f"SL/TP closer than broker trade_stops_level "
+                    f"({stops_level} pts / {min_stop_dist:.{digits}f})"
+                )
+
+        return True, "OK"
+
+    def place_market_order(self, symbol, order_type, lots, sl_price, tp_price, comment="ForexBot", max_spread_pips=3.0):
         """
         Transmits a market execution order directly to broker order book.
         order_type: mt5.ORDER_TYPE_BUY or mt5.ORDER_TYPE_SELL
@@ -159,6 +271,13 @@ class MT5BrokerConnector:
         norm_lots = self._normalize_volume(float(lots), sym_info)
         norm_sl = round(float(sl_price), digits)
         norm_tp = round(float(tp_price), digits)
+
+        ok, reason = self.validate_order_constraints(
+            order_type, price, norm_sl, norm_tp, tick.ask, tick.bid, sym_info, max_spread_pips=max_spread_pips
+        )
+        if not ok:
+            print(f"⚠️ Order blocked for {symbol}: {reason}")
+            return None
 
         request = {
             "action": mt5.TRADE_ACTION_DEAL,
